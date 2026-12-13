@@ -1,0 +1,851 @@
+=== settings.gradle.kts ===
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+rootProject.name = "HedgeFundManagerFree"
+include(":app")
+=== build.gradle.kts ===
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+}
+=== gradle.properties ===
+org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+org.gradle.parallel=true
+android.useAndroidX=true
+kotlin.code.style=official
+=== app/build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "de.freehedgefund.app"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "de.freehedgefund.app"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 2
+        versionName = "2.0.0"
+    }
+    buildFeatures { compose = true }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+    implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+}
+=== app/src/main/AndroidManifest.xml ===
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application android:allowBackup="true" android:label="HedgeFund Free" android:theme="@android:style/Theme.Material.NoActionBar" android:usesCleartextTraffic="false">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+    </application>
+</manifest>
+=== app/src/main/res/values/strings.xml ===
+<resources><string name="app_name">HedgeFund Free</string></resources>
+=== app/src/main/java/de/freehedgefund/app/Api2.kt ===
+package de.freehedgefund.app
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+data class Candle(val o: Double, val h: Double, val l: Double, val c: Double, val v: Double)
+
+data class ChartData(val name: String, val candles: List<Candle>, val updated: String)
+
+object Api2 {
+    private fun http(url: String, body: String? = null): String {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Android)")
+        c.connectTimeout = 10000
+        c.readTimeout = 15000
+        if (body != null) {
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(body.toByteArray()) }
+        }
+        return c.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    suspend fun chart(symbol: String, interval: String): ChartData = withContext(Dispatchers.IO) {
+        val s = URLEncoder.encode(symbol, "UTF-8")
+        val range = if (interval == "1wk") "5y" else "2y"
+        val r = JSONObject(http("https://query1.finance.yahoo.com/v8/finance/chart/$s?range=$range&interval=$interval"))
+            .getJSONObject("chart").getJSONArray("result").getJSONObject(0)
+        val meta = r.getJSONObject("meta")
+        val ts = r.optJSONArray("timestamp") ?: JSONArray()
+        val q = r.getJSONObject("indicators").getJSONArray("quote").getJSONObject(0)
+        val o = q.getJSONArray("open")
+        val h = q.getJSONArray("high")
+        val l = q.getJSONArray("low")
+        val c = q.getJSONArray("close")
+        val v = q.optJSONArray("volume") ?: JSONArray()
+        val idx = (0 until c.length()).filter { !c.isNull(it) && !o.isNull(it) && !h.isNull(it) && !l.isNull(it) }
+        val list = idx.map { Candle(o.getDouble(it), h.getDouble(it), l.getDouble(it), c.getDouble(it), if (v.isNull(it)) 0.0 else v.optDouble(it, 0.0)) }
+        val updated = if (idx.isEmpty() || ts.length() <= idx.last()) "—" else SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ts.getLong(idx.last()) * 1000))
+        ChartData(meta.optString("shortName", meta.optString("longName", symbol)), list, updated)
+    }
+
+    suspend fun candles(symbol: String, interval: String): List<Candle> = chart(symbol, interval).candles
+
+    private fun yahoo(q: String): List<Pair<String, String>> {
+        val enc = URLEncoder.encode(q, "UTF-8")
+        val j = JSONObject(http("https://query2.finance.yahoo.com/v1/finance/search?q=$enc&quotesCount=8&newsCount=0"))
+        val a = j.optJSONArray("quotes") ?: JSONArray()
+        return (0 until a.length()).map { a.getJSONObject(it) }.filter { it.has("symbol") }
+            .map { it.getString("symbol") to it.optString("shortname", it.optString("longname", "")) }
+    }
+
+    // Suche nach Name, Ticker, ISIN oder WKN (WKN/ISIN-Auflösung über OpenFIGI ohne Schlüssel)
+    suspend fun resolve(q: String): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val t = q.trim()
+        val u = t.uppercase()
+        val isin = Regex("[A-Z]{2}[A-Z0-9]{9}[0-9]").matches(u)
+        val wkn = Regex("[A-Z0-9]{6}").matches(u) && u.any { it.isDigit() }
+        var res: List<Pair<String, String>> = if (wkn) emptyList() else yahoo(t)
+        if (res.isEmpty() && (isin || wkn)) {
+            val type = if (isin) "ID_ISIN" else "ID_WERTPAPIER"
+            val body = "[{\"idType\":\"$type\",\"idValue\":\"$u\"}]"
+            val d = JSONArray(http("https://api.openfigi.com/v3/mapping", body)).getJSONObject(0).optJSONArray("data")
+            val name = d?.getJSONObject(0)?.optString("name", "") ?: ""
+            if (name.isNotEmpty()) res = yahoo(name)
+        }
+        res
+    }
+}
+=== app/src/main/java/de/freehedgefund/app/Detail.kt ===
+package de.freehedgefund.app
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import kotlin.math.max
+import kotlin.math.min
+
+@Composable
+fun FindingCard(f: Finding, method: Boolean) {
+    val mark = when (f.ok) { true -> "✓"; false -> "✗"; null -> "–" }
+    val col = when (f.ok) { true -> Color(0xFF2E9E4F); false -> Color(0xFFD93B3B); null -> Color.Gray }
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Text("$mark ${f.tool}", color = col, fontWeight = FontWeight.Bold)
+        Text(f.result)
+        if (method) Text("Methode: ${f.method}", style = MaterialTheme.typography.bodySmall)
+    }
+    HorizontalDivider()
+}
+
+@Composable
+fun Chart(cs: List<Candle>, r: Report) {
+    val show = 110
+    val off = max(0, cs.size - show)
+    val vis = cs.subList(off, cs.size)
+    val lo = vis.minOf { it.l }
+    val hi = vis.maxOf { it.h }
+    Canvas(Modifier.fillMaxWidth().height(320.dp)) {
+        val w = size.width
+        val h = size.height
+        val step = w / vis.size
+        fun y(p: Double): Float = (h - ((p - lo) / (hi - lo) * h)).toFloat()
+        r.zones.forEach { z ->
+            if (z.hi >= lo && z.lo <= hi) {
+                val top = y(min(z.hi, hi))
+                val bot = y(max(z.lo, lo))
+                drawRect(Color(0x332E9E4F), Offset(0f, top), Size(w, max(3f, bot - top)))
+            }
+        }
+        vis.forEachIndexed { i, c ->
+            val x = i * step + step / 2
+            val col = if (c.c >= c.o) Color(0xFF2E9E4F) else Color(0xFFD93B3B)
+            drawLine(col, Offset(x, y(c.h)), Offset(x, y(c.l)), 1.5f)
+            drawLine(col, Offset(x, y(c.o)), Offset(x, y(c.c)), max(2f, step * 0.6f))
+        }
+        fun hl(p: Double, col: Color) {
+            if (p.isFinite() && p >= lo && p <= hi) {
+                drawLine(col, Offset(0f, y(p)), Offset(w, y(p)), 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f)))
+            }
+        }
+        hl(r.entry, Color(0xFF2196F3))
+        hl(r.stop, Color(0xFFD93B3B))
+        hl(r.target, Color(0xFF2E9E4F))
+        val pts = r.waves.filter { it.first >= off }
+        val paint = android.graphics.Paint().apply { color = android.graphics.Color.rgb(255, 179, 0); textSize = 36f }
+        for (k in 0 until pts.size - 1) {
+            drawLine(
+                Color(0xFFFFB300),
+                Offset((pts[k].first - off) * step + step / 2, y(pts[k].second)),
+                Offset((pts[k + 1].first - off) * step + step / 2, y(pts[k + 1].second)), 3f
+            )
+        }
+        pts.forEachIndexed { k, pt ->
+            drawContext.canvas.nativeCanvas.drawText("$k", (pt.first - off) * step + step / 2, y(pt.second) - 8f, paint)
+        }
+    }
+}
+
+@Composable
+fun Detail(
+    sym: String, inWatch: Boolean, onToggleWatch: () -> Unit, onAlert: (Boolean, Double) -> Unit, onClose: () -> Unit
+) {
+    BackHandler { onClose() }
+    val ctx = LocalContext.current
+    var iv by remember(sym) { mutableStateOf("1d") }
+    var cs by remember(sym, iv) { mutableStateOf<List<Candle>?>(null) }
+    var err by remember(sym, iv) { mutableStateOf("") }
+    var tab by remember { mutableIntStateOf(0) }
+    var level by remember(sym) { mutableStateOf("") }
+    LaunchedEffect(sym, iv) {
+        cs = null
+        err = ""
+        try { cs = Api2.candles(sym, iv) } catch (e: Exception) { err = "Daten nicht ladbar" }
+    }
+    val data = cs
+    val rep = remember(data) { data?.let { buildReport(it) } }
+    var info by remember(sym) { mutableStateOf("") }
+    val setAlert = { above: Boolean, lv: Double ->
+        if (!lv.isNaN() && lv > 0) {
+            onAlert(above, lv)
+            info = "Alarm gesetzt: " + (if (above) "über " else "unter ") + fm(lv)
+        }
+    }
+    Surface(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onClose) { Text("‹ Zurück") }
+                Text(sym, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                TextButton(onClick = { iv = if (iv == "1d") "1wk" else "1d" }) { Text(if (iv == "1d") "Tageschart" else "Wochenchart") }
+            }
+            ScrollableTabRow(selectedTabIndex = tab) {
+                listOf("Fazit", "Chart", "Elliott", "Smart Money", "Plan", "Quellen").forEachIndexed { i, t ->
+                    Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
+                }
+            }
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(12.dp)) {
+                if (rep == null) {
+                    Text(if (err.isNotEmpty()) err else if (data == null) "Lade…" else "Zu wenig Kursdaten für die Analyse.")
+                } else when (tab) {
+                    0 -> {
+                        val col = when (rep.stage) { "Bestätigtes Long" -> Color(0xFF2E9E4F); "Beobachtungszone" -> Color(0xFFFFB300); else -> Color.Gray }
+                        Text(rep.stage, color = col, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        Text(rep.headline)
+                        Spacer(Modifier.height(8.dp))
+                        Text("Warum? Alle Prüfungen im Überblick", fontWeight = FontWeight.Bold)
+                        rep.findings.forEach { FindingCard(it, false) }
+                        Text("Regelbasierte Auswertung der Kursdaten. Keine Anlageberatung und keine Prognose.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    1 -> {
+                        Chart(data.orEmpty(), rep)
+                        Text(
+                            "Grüne Flächen: Fibonacci-Zone, Order Block, Fair Value Gap. Gestrichelt: blau Einstieg, rot Stop, grün Ziel. Orange Linie: Elliott-Zählung (0 bis 5).",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    2 -> {
+                        Text("Elliott-Zählung", fontWeight = FontWeight.Bold)
+                        rep.elliott.forEach { Text(it, Modifier.padding(vertical = 2.dp)) }
+                        Spacer(Modifier.height(8.dp))
+                        rep.findings.filter { it.tool == "Elliott-Wellen" || it.tool == "Fibonacci" }.forEach { FindingCard(it, true) }
+                    }
+                    3 -> {
+                        val smc = listOf("Order Block", "Fair Value Gap", "Liquidity Sweep", "Marktstruktur (BOS)", "Wyckoff / Bodenbildung")
+                        rep.findings.filter { it.tool in smc }.forEach { FindingCard(it, true) }
+                    }
+                    4 -> {
+                        rep.findings.filter { it.tool == "Trade-Plan" }.forEach { FindingCard(it, true) }
+                        Row {
+                            TextButton(onClick = { setAlert(false, rep.entry) }) { Text("Wecker Einstieg") }
+                            TextButton(onClick = { setAlert(false, rep.stop) }) { Text("Wecker Stop") }
+                            TextButton(onClick = { setAlert(true, rep.target) }) { Text("Wecker Ziel") }
+                        }
+                        OutlinedTextField(
+                            value = level,
+                            onValueChange = { level = it.replace(',', '.') },
+                            label = { Text("Eigener Kurs") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                        )
+                        Row {
+                            TextButton(onClick = { setAlert(true, level.toDoubleOrNull() ?: Double.NaN) }) { Text("Wenn über") }
+                            TextButton(onClick = { setAlert(false, level.toDoubleOrNull() ?: Double.NaN) }) { Text("Wenn unter") }
+                        }
+                        if (info.isNotEmpty()) Text(info, color = Color(0xFF2E9E4F))
+                        TextButton(onClick = onToggleWatch) { Text(if (inWatch) "Aus Watchlist löschen" else "Zur Watchlist") }
+                    }
+                    else -> {
+                        Text("Zum Gegenprüfen (öffnet den Browser):", fontWeight = FontWeight.Bold)
+                        val base = sym.substringBefore('.')
+                        listOf(
+                            "JustETF (ETF-Suche)" to "https://www.justetf.com/de/search.html?search=ETFS&query=" + Uri.encode(base),
+                            "Yahoo Finance" to "https://finance.yahoo.com/quote/" + Uri.encode(sym),
+                            "TradingView" to "https://www.tradingview.com/chart/?symbol=" + Uri.encode(sym),
+                            "finanzen.net" to "https://www.finanzen.net/suchergebnis.asp?_search=" + Uri.encode(base)
+                        ).forEach { (t, u) ->
+                            TextButton(onClick = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) }) { Text(t) }
+                        }
+                        Text(
+                            "Bei ETFs zeigt JustETF Kosten (TER), Index, Fondsgröße und Ertragsverwendung. Diese Daten liefert die App nicht.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+=== app/src/main/java/de/freehedgefund/app/Engine.kt ===
+package de.freehedgefund.app
+
+import kotlin.math.*
+
+data class Zone(val lo: Double, val hi: Double, val label: String)
+data class Finding(val tool: String, val method: String, val result: String, val ok: Boolean?)
+data class Pv(val i: Int, val p: Double, val high: Boolean)
+data class Report(
+    val stage: String, val headline: String, val findings: List<Finding>, val zones: List<Zone>,
+    val waves: List<Pair<Int, Double>>, val elliott: List<String>,
+    val entry: Double, val stop: Double, val target: Double, val crv: Double
+)
+
+fun fm(x: Double): String = if (x.isNaN()) "–" else "%.2f".format(x)
+
+fun ema(x: List<Double>, n: Int): List<Double> {
+    val k = 2.0 / (n + 1)
+    val out = ArrayList<Double>()
+    var e = x[0]
+    for (v in x) {
+        e = v * k + e * (1 - k)
+        out.add(e)
+    }
+    return out
+}
+
+fun rsiAt(c: List<Double>, i: Int, n: Int = 14): Double {
+    if (i < n) return Double.NaN
+    var g = 0.0
+    var l = 0.0
+    for (j in (i - n + 1)..i) {
+        val d = c[j] - c[j - 1]
+        if (d > 0) g += d else l -= d
+    }
+    return if (l == 0.0) 100.0 else 100 - 100 / (1 + g / l)
+}
+
+fun atr(cs: List<Candle>, n: Int = 14): Double {
+    val from = max(1, cs.size - n)
+    return (from until cs.size).map {
+        max(cs[it].h - cs[it].l, max(abs(cs[it].h - cs[it - 1].c), abs(cs[it].l - cs[it - 1].c)))
+    }.average()
+}
+
+fun pivots(cs: List<Candle>, k: Int = 4): List<Pv> {
+    val raw = ArrayList<Pv>()
+    for (i in k until cs.size - k) {
+        val w = cs.subList(i - k, i + k + 1)
+        if (cs[i].h == w.maxOf { it.h }) raw.add(Pv(i, cs[i].h, true))
+        if (cs[i].l == w.minOf { it.l }) raw.add(Pv(i, cs[i].l, false))
+    }
+    raw.sortBy { it.i }
+    val out = ArrayList<Pv>()
+    for (p in raw) {
+        val last = out.lastOrNull()
+        if (last != null && last.high == p.high) {
+            if ((p.high && p.p > last.p) || (!p.high && p.p < last.p)) out[out.size - 1] = p
+        } else {
+            out.add(p)
+        }
+    }
+    return out
+}
+
+fun elliott(p: List<Pv>): Pair<List<String>, List<Pair<Int, Double>>> {
+    for (len in 6 downTo 3) {
+        if (p.size < len) continue
+        val s = p.subList(p.size - len, p.size)
+        if (s[0].high) continue
+        val w = s.map { it.p }
+        val l1 = w[1] - w[0]
+        val ok2 = w[2] > w[0]
+        val ok3 = len < 4 || w[3] > w[1]
+        val ok4 = len < 5 || w[4] > w[1]
+        val ok5 = len < 6 || ((w[3] - w[2]) > min(l1, w[5] - w[4]) && w[5] > w[3])
+        if (!(ok2 && ok3 && ok4 && ok5)) continue
+        val o = arrayListOf("✓ Welle 2 fällt nicht unter den Start der Welle 1 (${fm(w[0])}).")
+        if (len >= 4) o.add("✓ Welle 3 endet über dem Ende von Welle 1 (${fm(w[1])}).")
+        if (len >= 5) o.add("✓ Welle 4 überlappt Welle 1 nicht (bleibt über ${fm(w[1])}).")
+        if (len >= 6) o.add("✓ Welle 3 ist nicht die kürzeste Antriebswelle.")
+        when (len) {
+            3 -> {
+                val rt = (w[1] - w[2]) / l1 * 100
+                o.add(0, "Zählung: Welle 2 vermutlich abgeschlossen (Rücksetzer ${"%.0f".format(rt)} % von Welle 1).")
+                o.add("Ziel Welle 3 (1,618 × Welle 1): ${fm(w[2] + 1.618 * l1)}")
+                o.add("Zählung ungültig bei Schlusskurs unter ${fm(w[0])}.")
+            }
+            4 -> {
+                val l3 = w[3] - w[2]
+                o.add(0, "Zählung: Welle 3 vermutlich beendet, Welle-4-Korrektur möglich.")
+                o.add("Erwartete Welle-4-Zone (38,2–50 % von Welle 3): ${fm(w[3] - 0.5 * l3)} bis ${fm(w[3] - 0.382 * l3)}")
+                o.add("Zählung ungültig bei Schlusskurs unter ${fm(w[1])}.")
+            }
+            5 -> {
+                o.add(0, "Zählung: Welle 4 vermutlich abgeschlossen, Welle 5 möglich.")
+                o.add("Ziele Welle 5: ${fm(w[4] + 0.618 * l1)} (0,618 × Welle 1) bis ${fm(w[4] + l1)} (1,0 × Welle 1)")
+                o.add("Zählung ungültig bei Schlusskurs unter ${fm(w[1])}.")
+            }
+            else -> {
+                val tot = w[5] - w[0]
+                o.add(0, "Zählung: fünfteiliger Aufwärtsimpuls komplett, Korrektur (A-B-C) wahrscheinlich.")
+                o.add("Korrekturzone (38,2–61,8 %): ${fm(w[5] - 0.618 * tot)} bis ${fm(w[5] - 0.382 * tot)}")
+            }
+        }
+        return o to s.map { it.i to it.p }
+    }
+    return listOf("Keine regelkonforme bullische Impulszählung gefunden. Elliott liefert hier derzeit kein Signal.") to emptyList<Pair<Int, Double>>()
+}
+
+fun findOb(cs: List<Candle>, at: Double): Zone? {
+    val n = cs.size
+    for (i in (n - 5) downTo max(1, n - 90)) {
+        if (cs[i].c < cs[i].o) {
+            val mx = cs.subList(i + 1, i + 5).maxOf { it.c }
+            if (mx - cs[i].h > 1.5 * at && cs.subList(i + 1, n).minOf { it.c } >= cs[i].l) return Zone(cs[i].l, cs[i].o, "Order Block")
+        }
+    }
+    return null
+}
+
+fun findFvg(cs: List<Candle>, at: Double): Zone? {
+    val n = cs.size
+    for (i in (n - 1) downTo max(2, n - 90)) {
+        val gap = cs[i].l - cs[i - 2].h
+        if (gap > 0.3 * at && (i == n - 1 || cs.subList(i + 1, n).minOf { it.l } > cs[i - 2].h)) return Zone(cs[i - 2].h, cs[i].l, "Fair Value Gap")
+    }
+    return null
+}
+
+fun findSweep(cs: List<Candle>): Double? {
+    var res: Double? = null
+    for (j in (cs.size - 10) until cs.size) {
+        val pl = cs.subList(j - 20, j).minOf { it.l }
+        if (cs[j].l < pl && cs[j].c > pl) res = pl
+    }
+    return res
+}
+
+fun buildReport(cs: List<Candle>): Report? {
+    if (cs.size < 80) return null
+    val n = cs.size
+    val c = cs.map { it.c }
+    val last = c.last()
+    val at = atr(cs)
+    val pv = pivots(cs)
+    val lows = pv.filter { !it.high }
+    val highs = pv.filter { it.high }
+    val fs = ArrayList<Finding>()
+    val zones = ArrayList<Zone>()
+
+    val s50 = sma(c, 50)
+    val s200 = sma(c, 200)
+    val trendOk = last > s50 && (s200.isNaN() || last > s200)
+    fs.add(Finding("Trend (SMA 50/200)",
+        "Liegt der Kurs über den gleitenden Durchschnitten der letzten 50 und 200 Kerzen, ist der übergeordnete Trend aufwärts gerichtet. Käufe gegen den Trend sind riskanter.",
+        "Kurs ${fm(last)} · SMA50 ${fm(s50)} · SMA200 ${fm(s200)}", trendOk))
+
+    val macd = ema(c, 12).zip(ema(c, 26)) { a, b -> a - b }
+    val hist = macd.last() - ema(macd, 9).last()
+    val rsiNow = rsiAt(c, n - 1)
+    val momOk = rsiNow > 50 && hist > 0
+    fs.add(Finding("Momentum (RSI + MACD)",
+        "RSI über 50 und ein positives MACD-Histogramm zeigen, dass die Käufer aktuell die Oberhand haben. Beides zusammen filtert schwache Erholungen heraus.",
+        "RSI ${"%.0f".format(rsiNow)} · MACD-Histogramm ${fm(hist)}", momOk))
+
+    val rec = cs.takeLast(20)
+    val upV = rec.filter { it.c >= it.o }.sumOf { it.v }
+    val dnV = rec.filter { it.c < it.o }.sumOf { it.v }
+    val volOk: Boolean? = if (upV + dnV == 0.0) null else upV > dnV * 1.1
+    fs.add(Finding("Volumen (Akkumulation)",
+        "Steigt der Kurs an Tagen mit deutlich mehr Umsatz als an Verlusttagen, spricht das für Akkumulation, also Nachfrage größerer Marktteilnehmer.",
+        if (volOk == null) "Keine Volumendaten für diesen Wert." else "Umsatz an Plus-Tagen ${"%.2f".format(upV / max(dnV, 1.0))}-mal so hoch wie an Minus-Tagen (20 Kerzen)", volOk))
+
+    val low52 = cs.takeLast(252).minOf { it.l }
+    val near52 = last / low52 - 1 < 0.15
+    val hl = lows.size >= 2 && lows.last().p > lows[lows.size - 2].p
+    val div = lows.size >= 2 && lows.last().p < lows[lows.size - 2].p && rsiAt(c, lows.last().i) > rsiAt(c, lows[lows.size - 2].i)
+    val sweep = findSweep(cs)
+    val boden = listOf(near52, hl, div, sweep != null).count { it }
+    fs.add(Finding("Wyckoff / Bodenbildung",
+        "Nach einem Abverkauf deuten Kurs nahe dem 52-Wochen-Tief, höhere Tiefs, eine bullische RSI-Divergenz und ein Spring (kurzer Bruch eines Tiefs mit Rückkehr) auf eine Akkumulationsphase hin.",
+        "Nahe 52W-Tief: ${if (near52) "ja" else "nein"} · höheres Tief: ${if (hl) "ja" else "nein"} · RSI-Divergenz: ${if (div) "ja" else "nein"} · Spring: ${if (sweep != null) "ja" else "nein"}", boden >= 2))
+
+    val ob = findOb(cs, at)
+    val fvg = findFvg(cs, at)
+    fun near(z: Zone?) = z != null && last <= z.hi * 1.03 && last >= z.lo * 0.97
+    if (ob != null) zones.add(ob)
+    if (fvg != null) zones.add(fvg)
+    if (sweep != null) zones.add(Zone(sweep, sweep, "Sweep-Level"))
+    fs.add(Finding("Order Block",
+        "Die letzte fallende Kerze vor einem starken Anstieg. Dort haben vermutlich große Käufer Orders platziert. Kehrt der Kurs zurück und hält die Zone, ist sie ein möglicher Einstieg.",
+        if (ob == null) "Kein ungebrochener bullischer Order Block in den letzten 90 Kerzen." else "Zone ${fm(ob.lo)} bis ${fm(ob.hi)}" + (if (near(ob)) " – Kurs ist in oder nahe der Zone." else " – Kurs ist weiter entfernt."),
+        if (near(ob)) true else null))
+    fs.add(Finding("Fair Value Gap",
+        "Eine Kurslücke zwischen drei Kerzen, in der kaum gehandelt wurde. Der Kurs kehrt oft zurück, um sie zu füllen. Die Lücke ist ein Rücklaufziel und keine garantierte Unterstützung.",
+        if (fvg == null) "Keine offene bullische Lücke in den letzten 90 Kerzen." else "Lücke ${fm(fvg.lo)} bis ${fm(fvg.hi)}" + (if (near(fvg)) " – Kurs ist nahe der Lücke." else " – Kurs ist weiter entfernt."),
+        if (near(fvg)) true else null))
+    fs.add(Finding("Liquidity Sweep",
+        "Der Kurs sticht kurz unter ein markantes Tief (dort liegen viele Stop-Orders) und schließt sofort wieder darüber. Das kann ein Hinweis sein, dass Verkäufer erschöpft sind.",
+        if (sweep == null) "Kein Sweep in den letzten 10 Kerzen." else "Sweep unter ${fm(sweep)} mit Rückkehr darüber.",
+        if (sweep != null) true else null))
+    val bos = highs.isNotEmpty() && last > highs.last().p
+    fs.add(Finding("Marktstruktur (BOS)",
+        "Ein Schlusskurs über dem letzten Swing-Hoch (Break of Structure) zeigt, dass die Käufer die Kontrolle übernehmen. Erst dann wird aus einer Zone ein Setup.",
+        if (highs.isEmpty()) "Kein Swing-Hoch erkannt." else "Letztes Swing-Hoch ${fm(highs.last().p)} – " + (if (bos) "überschritten." else "noch nicht überschritten."),
+        if (bos) true else false))
+
+    val ll = lows.lastOrNull()
+    var leg = 0.0
+    var fibLo = Double.NaN
+    var fibHi = Double.NaN
+    if (ll != null) {
+        leg = cs.subList(ll.i, n).maxOf { it.h } - ll.p
+        if (leg > 2 * at) {
+            val hh = ll.p + leg
+            fibLo = hh - 0.618 * leg
+            fibHi = hh - 0.5 * leg
+            zones.add(Zone(fibLo, fibHi, "Fibonacci 0,5–0,618"))
+        }
+    }
+    val inFib = !fibLo.isNaN() && last >= fibLo * 0.99 && last <= fibHi * 1.01
+    fs.add(Finding("Fibonacci",
+        "Nach einem Anstieg korrigiert der Kurs oft 50 bis 61,8 % der Bewegung, bevor der Trend weiterläuft. Diese Zone ist der klassische Pullback-Einstiegsbereich.",
+        if (fibLo.isNaN()) "Kein klarer Aufwärtsimpuls seit dem letzten Tief." else "Zone ${fm(fibLo)} bis ${fm(fibHi)}" + (if (inFib) " – Kurs ist in der Zone." else " – Kurs ist nicht in der Zone."),
+        if (inFib) true else null))
+
+    val ell = elliott(pv)
+    val ellBuy = ell.first[0].startsWith("Zählung: Welle 2") || ell.first[0].startsWith("Zählung: Welle 4")
+    fs.add(Finding("Elliott-Wellen",
+        "Elliott beschreibt Trends als fünf Impulswellen mit drei Korrekturwellen. Die App prüft die Regeln (Welle 2 unter dem Start, Welle 4 im Bereich von Welle 1, kürzeste Welle 3 gelten als ungültig). Zählungen sind mehrdeutig und nur ein Szenario.",
+        ell.first[0], if (ell.second.isEmpty()) null else ellBuy))
+
+    var entry = Double.NaN
+    var stop = Double.NaN
+    var target = Double.NaN
+    var crv = Double.NaN
+    if (ll != null && leg > 2 * at) {
+        entry = min(last, fibHi)
+        stop = min(ll.p, ob?.lo ?: ll.p) - at
+        target = ll.p + 1.618 * leg
+        if (entry > stop && target > entry) crv = (target - entry) / (entry - stop)
+    }
+    fs.add(Finding("Trade-Plan",
+        "Einstieg im Rücklauf zur Fibonacci-Zone, Stop-Loss unter dem Swing-Tief minus eine ATR (typische Tagesschwankung), Ziel bei der Fibonacci-Extension 1,618. Freigabe erst ab Chance-Risiko 2:1.",
+        if (crv.isNaN()) "Kein berechenbarer Plan (kein klarer Impuls)." else "Einstieg ${fm(entry)} · Stop ${fm(stop)} · Ziel ${fm(target)} · CRV ${fm(crv)}:1", if (crv.isNaN()) null else crv >= 2.0))
+
+    val confirmed = trendOk && momOk && volOk == true && crv >= 2.0
+    val hints = listOf(near(ob), near(fvg), sweep != null, inFib, boden >= 2, ellBuy).count { it }
+    val watch = hints >= 2
+    val missing = listOfNotNull(
+        if (!trendOk) "Trend" else null,
+        if (!momOk) "Momentum" else null,
+        if (volOk != true) "Volumenbestätigung" else null,
+        if (crv.isNaN() || crv < 2.0) "Chance-Risiko 2:1" else null
+    )
+    val stage = if (confirmed) "Bestätigtes Long" else if (watch) "Beobachtungszone" else "Kein Signal"
+    val headline = when (stage) {
+        "Bestätigtes Long" -> "Trend, Momentum und Volumen stimmen überein, CRV ${fm(crv)}:1. Das Setup erfüllt alle Kriterien der App."
+        "Beobachtungszone" -> "Interessante Zone, aber noch kein bestätigter Kauf. Es fehlt: ${missing.joinToString(", ")}."
+        else -> "Kein erkennbares Setup. Es fehlt: ${missing.joinToString(", ")}."
+    }
+    return Report(stage, headline, fs, zones, ell.second, ell.first, entry, stop, target, crv)
+}
+
+fun sma(c: List<Double>, n: Int): Double = if (c.size >= n) c.takeLast(n).average() else Double.NaN
+=== app/src/main/java/de/freehedgefund/app/MainActivity.kt ===
+package de.freehedgefund.app
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.work.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URL
+import java.text.NumberFormat
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.math.*
+
+private val Bg = Color(0xFF080D17)
+private val Panel = Color(0xFF111A29)
+private val Panel2 = Color(0xFF172337)
+private val Green = Color(0xFF38D9A9)
+private val Red = Color(0xFFFF7185)
+private val Muted = Color(0xFF8493A8)
+private val White = Color(0xFFEAF0F8)
+private val WORLD = listOf("^GSPC", "^IXIC", "^DJI", "^GDAXI", "^STOXX50E", "^FTSE", "^N225", "^HSI", "GC=F", "SI=F", "CL=F", "EURUSD=X", "BTC-USD")
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        createChannel(this)
+        PriceAlertScheduler.schedule(this)
+        setContent { HedgeApp(this) }
+    }
+}
+
+data class Quote(val symbol: String, val name: String, val price: Double, val change: Double, val history: List<Double>, val updated: String)
+data class PriceAlert(val id: Long, val symbol: String, val target: Double, val direction: String, val active: Boolean = true)
+
+object Store {
+    private const val PREF = "hf_local"
+    fun symbols(c: Context): List<String> = c.getSharedPreferences(PREF, 0).getString("symbols", "NVDA,GOOGL,AMD,INTC,SI=F,SPY")!!.split(",").filter { it.isNotBlank() }
+    fun saveSymbols(c: Context, xs: List<String>) { c.getSharedPreferences(PREF, 0).edit().putString("symbols", xs.distinct().joinToString(",")).apply() }
+    fun alerts(c: Context): List<PriceAlert> {
+        val raw = c.getSharedPreferences(PREF, 0).getString("alerts", "[]") ?: "[]"
+        return try { val a=JSONArray(raw); (0 until a.length()).map { val o=a.getJSONObject(it); PriceAlert(o.getLong("id"),o.getString("symbol"),o.getDouble("target"),o.getString("direction"),o.optBoolean("active",true)) } } catch (_:Exception) { emptyList() }
+    }
+    fun saveAlerts(c: Context, xs: List<PriceAlert>) { val a=JSONArray(); xs.forEach { a.put(JSONObject().put("id",it.id).put("symbol",it.symbol).put("target",it.target).put("direction",it.direction).put("active",it.active)) }; c.getSharedPreferences(PREF,0).edit().putString("alerts",a.toString()).apply() }
+}
+
+object MarketData {
+    suspend fun quote(symbol: String): Quote? {
+        try {
+            val ch = Api2.chart(symbol.trim(), "1d")
+            val cl = ch.candles.map { it.c }
+            if (cl.size >= 2) return Quote(symbol.trim().uppercase(), ch.name.ifBlank { prettyName(symbol) }, cl.last(), (cl.last() / cl[cl.size - 2] - 1) * 100, cl.takeLast(90), ch.updated)
+        } catch (_: Exception) { }
+        return quoteStooq(symbol)
+    }
+    private suspend fun quoteStooq(symbol: String): Quote? = withContext(Dispatchers.IO) {
+        try {
+            val s = symbol.trim().lowercase(Locale.US)
+            val url = "https://stooq.com/q/d/l/?s=$s&i=d"
+            val csv = URL(url).openConnection().apply { connectTimeout=9000; readTimeout=9000; setRequestProperty("User-Agent","Mozilla/5.0") }.getInputStream().bufferedReader().use { it.readText() }
+            val rows = csv.lines().drop(1).mapNotNull { line ->
+                val p=line.split(","); if(p.size<6) null else p[4].toDoubleOrNull()?.let { p[0] to it }
+            }
+            if(rows.size < 2) return@withContext null
+            val closes=rows.map{it.second}; val last=closes.last(); val prev=closes[closes.lastIndex-1]
+            Quote(symbol.uppercase(), prettyName(symbol), last, (last/prev-1)*100, closes.takeLast(90), rows.last().first)
+        } catch (_:Exception) { null }
+    }
+    private fun prettyName(s:String)=when(s.uppercase()) { "AAPL.US"->"Apple"; "MSFT.US"->"Microsoft"; "NVDA.US"->"NVIDIA"; "SPY.US"->"S&P 500 ETF"; "QQQ.US"->"Nasdaq 100 ETF"; "GLD.US"->"Gold ETF"; "SLV.US"->"Silver ETF"; "TSLA.US"->"Tesla"; "AMZN.US"->"Amazon"; "GOOGL.US"->"Alphabet"; else->s.uppercase() }
+}
+
+class PriceAlertWorker(ctx: Context, params: WorkerParameters): CoroutineWorker(ctx, params) {
+    override suspend fun doWork(): Result {
+        val alerts=Store.alerts(applicationContext).filter{it.active}
+        var changed=false
+        alerts.groupBy{it.symbol}.forEach { (symbol, group) ->
+            val q=MarketData.quote(symbol) ?: return@forEach
+            group.forEach { a ->
+                val hit=if(a.direction=="ABOVE") q.price>=a.target else q.price<=a.target
+                if(hit) {
+                    notifyPrice(applicationContext,a,q.price)
+                    val all=Store.alerts(applicationContext).map{if(it.id==a.id) it.copy(active=false) else it}
+                    Store.saveAlerts(applicationContext,all); changed=true
+                }
+            }
+        }
+        return Result.success()
+    }
+}
+object PriceAlertScheduler { fun schedule(c:Context) { val req=PeriodicWorkRequestBuilder<PriceAlertWorker>(15,TimeUnit.MINUTES).setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build(); WorkManager.getInstance(c).enqueueUniquePeriodicWork("hf_price_alerts",ExistingPeriodicWorkPolicy.KEEP,req) } }
+
+private fun createChannel(c:Context) { if(Build.VERSION.SDK_INT>=26) { val nm=c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager; nm.createNotificationChannel(NotificationChannel("price_alerts","Preisalarme",NotificationManager.IMPORTANCE_HIGH)) } }
+private fun notifyPrice(c:Context,a:PriceAlert,price:Double) { val n=NotificationCompat.Builder(c,"price_alerts").setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Preisziel erreicht: ${a.symbol}").setContentText("Kurs: ${fmt(price)} – Ziel: ${fmt(a.target)}").setPriority(NotificationCompat.PRIORITY_HIGH).setAutoCancel(true).build(); (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(a.id.toInt(),n) }
+
+@Composable fun HedgeApp(context:Context) {
+    var tab by remember { mutableStateOf(0) }
+    var quotes by remember { mutableStateOf<List<Quote>>(emptyList()) }
+    var world by remember { mutableStateOf<List<Quote>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var alerts by remember { mutableStateOf(Store.alerts(context)) }
+    var symbols by remember { mutableStateOf(Store.symbols(context)) }
+    var selected by remember { mutableStateOf<Quote?>(null) }
+    var addSymbol by remember { mutableStateOf("") }
+    var showAdd by remember { mutableStateOf(false) }
+    var showAlert by remember { mutableStateOf(false) }
+    var alertSymbol by remember { mutableStateOf("NVDA") }
+    var alertTarget by remember { mutableStateOf("") }
+    var alertDirection by remember { mutableStateOf("ABOVE") }
+    val scope= rememberCoroutineScope()
+    val permission= rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) { if(Build.VERSION.SDK_INT>=33 && ContextCompat.checkSelfPermission(context,Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED) permission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    fun refresh() { scope.launch { loading=true; quotes=coroutineScope { symbols.map { async { MarketData.quote(it) } }.awaitAll().filterNotNull() }; loading=false; world=coroutineScope { WORLD.map { async { MarketData.quote(it) } }.awaitAll().filterNotNull() } } }
+    LaunchedEffect(symbols) { refresh() }
+    MaterialTheme(colorScheme=darkColorScheme(primary=Green,background=Bg,surface=Panel,onBackground=White,onSurface=White)) {
+        Surface(Modifier.fillMaxSize(),color=Bg) {
+            Column(Modifier.fillMaxSize()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=20.dp, vertical=18.dp),verticalAlignment=Alignment.CenterVertically) {
+                    Box(Modifier.size(38.dp).background(Green.copy(alpha=.14f),RoundedCornerShape(12.dp)),contentAlignment=Alignment.Center){ Icon(Icons.Default.ShowChart,null,tint=Green) }
+                    Spacer(Modifier.width(11.dp)); Column(Modifier.weight(1f)){ Text("HEDGEFUND",fontSize=16.sp,fontWeight=FontWeight.Black,letterSpacing=1.5.sp); Text("MANAGER  /  FREE",fontSize=10.sp,color=Muted,letterSpacing=2.sp) }
+                    IconButton(onClick={refresh()}) { Icon(Icons.Default.Refresh,null,tint=if(loading)Green else Muted) }
+                }
+                if(selected!=null) Box(Modifier.weight(1f)) { val sq=selected!!; Detail(sq.symbol, sq.symbol in symbols, onToggleWatch={ symbols=if(sq.symbol in symbols) symbols-sq.symbol else symbols+sq.symbol; Store.saveSymbols(context,symbols) }, onAlert={ above,v -> alerts=alerts+PriceAlert(System.currentTimeMillis(),sq.symbol,v,if(above)"ABOVE" else "BELOW"); Store.saveAlerts(context,alerts) }, onClose={selected=null}) }
+                else when(tab) {
+                    0 -> Dashboard(quotes,loading,alerts.size,onSelect={selected=it},onAdd={showAdd=true},onRefresh={refresh()})
+                    1 -> Markets((world + quotes.filter { q -> world.none { w -> w.symbol == q.symbol } }).sortedByDescending { it.change },onSelect={selected=it},onAdd={showAdd=true})
+                    2 -> AlertsScreen(alerts,onAdd={showAlert=true},onDelete={id->alerts=alerts.filterNot{it.id==id};Store.saveAlerts(context,alerts)})
+                    else -> LearnScreen()
+                }
+                if(selected==null) Navigation(tab){tab=it}
+            }
+        }
+    }
+    if(showAdd) AddDialog(onDismiss={showAdd=false}) { s -> symbols=(symbols+s).distinct(); Store.saveSymbols(context,symbols); showAdd=false }
+    if(showAlert) AlertDialog(onDismissRequest={showAlert=false},title={Text("Neuer Preisalarm")},text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)){OutlinedTextField(alertSymbol,{alertSymbol=it.uppercase()},label={Text("Ticker")},singleLine=true);OutlinedTextField(alertTarget,{alertTarget=it},label={Text("Zielkurs")},singleLine=true);Row(verticalAlignment=Alignment.CenterVertically){FilterChip(selected=alertDirection=="ABOVE",onClick={alertDirection="ABOVE"},label={Text("Über")});Spacer(Modifier.width(8.dp));FilterChip(selected=alertDirection=="BELOW",onClick={alertDirection="BELOW"},label={Text("Unter")})};Text("Prüfung etwa alle 15 Minuten, sofern Android Hintergrundarbeit zulässt.",fontSize=11.sp,color=Muted)}},confirmButton={TextButton(onClick={val v=alertTarget.replace(',','.').toDoubleOrNull();if(v!=null&&v>0){alerts=alerts+PriceAlert(System.currentTimeMillis(),alertSymbol.trim(),v,alertDirection);Store.saveAlerts(context,alerts);showAlert=false;alertTarget=""}}){Text("Alarm speichern")}},dismissButton={TextButton(onClick={showAlert=false}){Text("Abbrechen")}})
+}
+
+@Composable private fun ColumnScope.Dashboard(quotes:List<Quote>,loading:Boolean,alertCount:Int,onSelect:(Quote)->Unit,onAdd:()->Unit,onRefresh:()->Unit) {
+    LazyColumn(Modifier.weight(1f),contentPadding=PaddingValues(horizontal=18.dp, vertical=4.dp),verticalArrangement=Arrangement.spacedBy(14.dp)) {
+        item { Column { Text("MARKTÜBERSICHT",fontSize=11.sp,color=Muted,letterSpacing=2.sp); Spacer(Modifier.height(6.dp)); Text("Guten Tag.",fontSize=28.sp,fontWeight=FontWeight.Bold); Text("Dein Long-only Investment Cockpit.",color=Muted,fontSize=13.sp) } }
+        item { Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) { MetricCard("WATCHLIST",quotes.size.toString(),"Assets",Modifier.weight(1f)); MetricCard("ALARME",alertCount.toString(),"Aktiv / gesamt",Modifier.weight(1f)); MetricCard("DATEN",if(loading)"…" else "DAILY","Yahoo Feed",Modifier.weight(1f)) } }
+        item { Row(verticalAlignment=Alignment.CenterVertically){Text("DEINE WATCHLIST",fontWeight=FontWeight.Bold,fontSize=13.sp,letterSpacing=1.sp,modifier=Modifier.weight(1f)); TextButton(onClick=onAdd){Icon(Icons.Default.Add,null);Text("Asset")} } }
+        if(loading && quotes.isEmpty()) item { Box(Modifier.fillMaxWidth().padding(30.dp),contentAlignment=Alignment.Center){CircularProgressIndicator(color=Green)} }
+        if(!loading && quotes.isEmpty()) item { CardBlock { Text("Noch keine Kursdaten verfügbar",fontWeight=FontWeight.Bold); Text("Ticker prüfen (Suche mit Name, ISIN oder WKN) oder später erneut laden.",color=Muted,fontSize=12.sp); TextButton(onClick=onRefresh){Text("Erneut versuchen")} } }
+        items(quotes){ q->QuoteRow(q){onSelect(q)} }
+        item { Text("Datenquelle: Yahoo Finance (inoffiziell) · Tageskurse · ${quotes.firstOrNull()?.updated ?: "—"}",fontSize=10.sp,color=Muted,modifier=Modifier.padding(bottom=8.dp)) }
+    }
+}
+@Composable private fun ColumnScope.Markets(quotes:List<Quote>,onSelect:(Quote)->Unit,onAdd:()->Unit){Column(Modifier.weight(1f).padding(horizontal=18.dp)){Row(verticalAlignment=Alignment.CenterVertically){Text("MÄRKTE",fontWeight=FontWeight.Bold,fontSize=22.sp,modifier=Modifier.weight(1f));TextButton(onClick=onAdd){Text("+ Ticker")}};Text("Weltmärkte und deine Watchlist, stärkste zuerst.",color=Muted,fontSize=12.sp);Spacer(Modifier.height(14.dp));LazyColumn(verticalArrangement=Arrangement.spacedBy(10.dp)){items(quotes){QuoteRow(it){onSelect(it)}}}}}
+@Composable private fun ColumnScope.AlertsScreen(alerts:List<PriceAlert>,onAdd:()->Unit,onDelete:(Long)->Unit){Column(Modifier.weight(1f).padding(horizontal=18.dp)){Row(verticalAlignment=Alignment.CenterVertically){Text("PREISALARME",fontWeight=FontWeight.Bold,fontSize=21.sp,modifier=Modifier.weight(1f));TextButton(onClick=onAdd){Icon(Icons.Default.Add,null);Text("Neu")}};Text("Einmalige Kursalarme · lokale Benachrichtigungen",color=Muted,fontSize=12.sp);Spacer(Modifier.height(14.dp));if(alerts.isEmpty()) CardBlock { Icon(Icons.Default.NotificationsNone,null,tint=Green);Text("Noch keine Alarme",fontWeight=FontWeight.Bold);Text("Lege ein Kursziel fest und lass die App es regelmäßig prüfen.",color=Muted,fontSize=12.sp);TextButton(onClick=onAdd){Text("Ersten Alarm erstellen")} };LazyColumn(verticalArrangement=Arrangement.spacedBy(9.dp)){items(alerts){a->CardBlock{Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text(a.symbol,fontWeight=FontWeight.Bold);Text("${if(a.direction=="ABOVE")"Über" else "Unter"} ${fmt(a.target)}",color=Muted,fontSize=12.sp)};Text(if(a.active)"AKTIV" else "AUSGELÖST",color=if(a.active)Green else Muted,fontSize=10.sp);IconButton(onClick={onDelete(a.id)}){Icon(Icons.Default.DeleteOutline,null,tint=Muted)}}}}}}}
+@Composable private fun ColumnScope.AssetDetail(q:Quote,onBack:()->Unit,onAlert:()->Unit){Column(Modifier.weight(1f).padding(horizontal=18.dp)){TextButton(onClick=onBack){Icon(Icons.Default.ArrowBack,null);Text("Zurück")};Text(q.name.uppercase(),fontSize=11.sp,color=Muted,letterSpacing=2.sp);Text(q.symbol,fontSize=25.sp,fontWeight=FontWeight.Bold);Row(verticalAlignment=Alignment.Bottom){Text(fmt(q.price),fontSize=31.sp,fontWeight=FontWeight.Bold);Spacer(Modifier.width(10.dp));Text("${if(q.change>=0)"+" else ""}${"%.2f".format(Locale.US,q.change)}%",color=if(q.change>=0)Green else Red,fontWeight=FontWeight.SemiBold,modifier=Modifier.padding(bottom=6.dp))};Spacer(Modifier.height(14.dp));CardBlock{Text("KURSVERLAUF · LETZTE ${q.history.size} HANDELSTAGE",fontSize=10.sp,color=Muted,letterSpacing=1.sp);Spacer(Modifier.height(10.dp));PriceChart(q.history,Modifier.fillMaxWidth().height(170.dp))};Spacer(Modifier.height(12.dp));val rsi=rsi(q.history);val sma20=q.history.takeLast(20).average();val sma50=q.history.takeLast(50).average();val score=((if(q.price>sma20)25 else 0)+(if(q.price>sma50)25 else 0)+(if(rsi in 45.0..70.0)25 else 0)+(if(q.change>0)25 else 0));CardBlock{Text("TECHNISCHE KENNZAHLEN",fontWeight=FontWeight.Bold,fontSize=12.sp);Spacer(Modifier.height(10.dp));MetricLine("RSI (14)","%.1f".format(Locale.US,rsi));MetricLine("SMA 20",fmt(sma20));MetricLine("SMA 50",fmt(sma50));MetricLine("Long-Momentum Score","$score / 100",Green);Text("Vereinfachter Indikator-Score, kein verlässliches Kaufsignal.",fontSize=10.sp,color=Muted)};Spacer(Modifier.height(12.dp));Button(onClick=onAlert,modifier=Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Green,contentColor=Bg)){Icon(Icons.Default.NotificationsActive,null);Spacer(Modifier.width(8.dp));Text("PREISALARM EINRICHTEN",fontWeight=FontWeight.Bold)};Text("Letzter Datenstand: ${q.updated} · Tagesdaten",fontSize=10.sp,color=Muted,modifier=Modifier.padding(top=10.dp))}}
+@Composable private fun ColumnScope.LearnScreen(){LazyColumn(Modifier.weight(1f).padding(horizontal=18.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){item{Text("WISSEN & METHODIK",fontWeight=FontWeight.Bold,fontSize=21.sp);Text("Kurz erklärt – jede Kennzahl soll nachvollziehbar bleiben.",color=Muted,fontSize=12.sp)};items(listOf("Elliott-Wellen" to "Trends bestehen aus fünf Impulswellen und drei Korrekturwellen. Die App prüft die Regeln und zeigt eine Zählung samt Ungültigkeitsmarke. Zählungen sind mehrdeutig und nur ein Szenario.","Smart Money: Order Block, FVG, Sweep" to "Order Block: letzte Gegenkerze vor einem starken Anstieg. Fair Value Gap: Kurslücke zwischen drei Kerzen. Liquidity Sweep: kurzer Bruch eines Tiefs mit Rückkehr. Sie markieren Zonen, in denen größere Käufer aktiv gewesen sein könnten.","Wyckoff und Bodenbildung" to "Nach einem Abverkauf deuten höhere Tiefs, RSI-Divergenz und ein Spring auf Akkumulation hin. Erst ein Strukturbruch nach oben macht daraus ein Setup.","RSI (Relative Strength Index)" to "Momentum-Oszillator von 0 bis 100. Werte über 70 gelten oft als überkauft, unter 30 als überverkauft. Das ist kein automatisches Handelssignal.","SMA 20 / 50" to "Einfacher gleitender Durchschnitt der letzten 20 bzw. 50 Handelstage. Er glättet Kursschwankungen und zeigt Trends.","Long-Momentum Score" to "Eine einfache Orientierung aus Kurslage gegenüber gleitenden Durchschnitten, RSI und Tagesveränderung. Kein KI-Modell und keine Anlageempfehlung.","Preisalarme" to "Die App prüft gespeicherte Kursziele im Hintergrund ungefähr alle 15 Minuten. Android kann Prüfungen verzögern; keine Echtzeitgarantie.","Datenqualität" to "Kostenlose Datenfeeds können verzögert, unvollständig oder zeitweise nicht erreichbar sein. Immer Symbol und Zeitstempel prüfen.")){(title,body)->CardBlock{Text(title,fontWeight=FontWeight.Bold);Text(body,color=Muted,fontSize=12.sp,lineHeight=18.sp)}};item{Text("Keine Anlageberatung. Vergangene Wertentwicklung ist kein verlässlicher Indikator für zukünftige Ergebnisse.",color=Muted,fontSize=10.sp,modifier=Modifier.padding(vertical=8.dp))}}}
+
+@Composable private fun Navigation(tab:Int,onTab:(Int)->Unit){NavigationBar(containerColor=Panel){val items=listOf("Übersicht" to Icons.Default.Dashboard,"Märkte" to Icons.Default.TrendingUp,"Alarme" to Icons.Default.Notifications,"Wissen" to Icons.Default.School);items.forEachIndexed{index,p->NavigationBarItem(selected=tab==index,onClick={onTab(index)},icon={Icon(p.second,null)},label={Text(p.first,fontSize=10.sp)},colors=NavigationBarItemDefaults.colors(selectedIconColor=Green,selectedTextColor=Green,indicatorColor=Green.copy(alpha=.12f),unselectedIconColor=Muted,unselectedTextColor=Muted))}}}
+@Composable private fun MetricCard(label:String,value:String,sub:String,modifier:Modifier=Modifier){Card(modifier,colors=CardDefaults.cardColors(containerColor=Panel),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(12.dp)){Text(label,fontSize=9.sp,color=Muted,letterSpacing=1.sp);Spacer(Modifier.height(6.dp));Text(value,fontSize=20.sp,fontWeight=FontWeight.Bold);Text(sub,fontSize=9.sp,color=Muted)}}}
+@Composable private fun CardBlock(content:@Composable ColumnScope.()->Unit){Card(colors=CardDefaults.cardColors(containerColor=Panel),shape=RoundedCornerShape(16.dp),modifier=Modifier.fillMaxWidth()){Column(Modifier.padding(15.dp),content=content)}}
+@Composable private fun QuoteRow(q:Quote,onClick:()->Unit){Card(Modifier.fillMaxWidth().clickable(onClick=onClick),colors=CardDefaults.cardColors(containerColor=Panel),shape=RoundedCornerShape(14.dp)){Row(Modifier.padding(14.dp),verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text(q.name,fontWeight=FontWeight.SemiBold);Text(q.symbol,fontSize=10.sp,color=Muted)};Column(horizontalAlignment=Alignment.End){Text(fmt(q.price),fontWeight=FontWeight.Bold);Text("${if(q.change>=0)"+" else ""}${"%.2f".format(Locale.US,q.change)}%",fontSize=11.sp,color=if(q.change>=0)Green else Red)}}}}
+@Composable private fun MetricLine(label:String,value:String,color:Color=White){Row(Modifier.fillMaxWidth().padding(vertical=4.dp),horizontalArrangement=Arrangement.SpaceBetween){Text(label,color=Muted,fontSize=12.sp);Text(value,color=color,fontSize=12.sp,fontWeight=FontWeight.SemiBold)}}
+@Composable private fun PriceChart(values:List<Double>,modifier:Modifier=Modifier){Canvas(modifier){if(values.size<2)return@Canvas;val lo=values.minOrNull()?:0.0;val hi=values.maxOrNull()?:1.0;val range=(hi-lo).takeIf{it>0}?:1.0;val pts=values.mapIndexed{i,v->Offset(size.width*i/(values.size-1),size.height-(v-lo).toFloat()/range.toFloat()*size.height)};for(i in 0 until 3){val y=size.height*i/2;drawLine(Panel2,Offset(0f,y),Offset(size.width,y),1f)};val path=Path().apply{moveTo(pts.first().x,pts.first().y);pts.drop(1).forEach{lineTo(it.x,it.y)}};drawPath(path,Green,style=androidx.compose.ui.graphics.drawscope.Stroke(width=3f));val fill=Path().apply{addPath(path);lineTo(size.width,size.height);lineTo(0f,size.height);close()};drawPath(fill,Brush.verticalGradient(listOf(Green.copy(alpha=.22f),Color.Transparent)))}}
+private fun rsi(xs:List<Double>):Double{if(xs.size<15)return 50.0;val ds=xs.zipWithNext{a,b->b-a}.takeLast(14);val up=ds.filter{it>0}.sum()/14;val down=-ds.filter{it<0}.sum()/14;return if(down==0.0)100.0 else 100-100/(1+up/down)}
+private fun fmt(v:Double)=NumberFormat.getCurrencyInstance(Locale.US).format(v)
+=== app/src/main/java/de/freehedgefund/app/Search.kt ===
+package de.freehedgefund.app
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+
+@Composable
+fun AddDialog(onDismiss: () -> Unit, onPick: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var q by remember { mutableStateOf("") }
+    var res by remember { mutableStateOf(listOf<Pair<String, String>>()) }
+    var busy by remember { mutableStateOf(false) }
+    var msg by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Asset hinzufügen") },
+        text = {
+            Column {
+                OutlinedTextField(value = q, onValueChange = { q = it }, label = { Text("Name, Ticker, ISIN oder WKN") }, singleLine = true)
+                Row {
+                    TextButton(onClick = {
+                        scope.launch {
+                            busy = true
+                            msg = ""
+                            res = try { Api2.resolve(q) } catch (e: Exception) { emptyList() }
+                            if (res.isEmpty()) msg = "Nichts gefunden. Probiere den Ticker direkt."
+                            busy = false
+                        }
+                    }) { Text(if (busy) "Suche…" else "Suchen") }
+                    TextButton(onClick = {
+                        val t = q.trim().uppercase()
+                        if (t.isNotEmpty()) onPick(t)
+                    }) { Text("Ticker direkt") }
+                }
+                if (msg.isNotEmpty()) Text(msg, fontSize = 12.sp)
+                res.forEach { (sym, nm) ->
+                    Text("$sym  $nm", Modifier.fillMaxWidth().clickable { onPick(sym) }.padding(8.dp))
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } }
+    )
+}

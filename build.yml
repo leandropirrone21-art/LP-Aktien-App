@@ -1,0 +1,47 @@
+name: APK bauen
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Projekt aus bundle.txt entpacken
+        run: |
+          python3 - <<'PY'
+          import os, re
+          cur = None
+          buf = []
+          def flush():
+              if cur:
+                  os.makedirs(os.path.dirname(cur) or '.', exist_ok=True)
+                  open(cur, 'w', encoding='utf-8').write(''.join(buf))
+          for line in open('bundle.txt', encoding='utf-8'):
+              m = re.match(r'^=== (.+?) ===\s*$', line)
+              if m:
+                  flush()
+                  cur = m.group(1)
+                  buf = []
+              else:
+                  buf.append(line)
+          flush()
+          PY
+      - name: APK bauen
+        run: gradle assembleDebug --no-daemon
+      - name: APK als Release veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk aktien-app.apk
+          gh release create "build-${{ github.run_number }}" aktien-app.apk --title "Build ${{ github.run_number }}" --notes "Debug-APK"
